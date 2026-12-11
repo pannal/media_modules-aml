@@ -10092,12 +10092,14 @@ static inline void hevc_update_gvs(struct hevc_state_s *hevc, struct PIC_s *pic)
 }
 
 #define P3I_BORDER_BLACK_MAX 22
+#define P3I_BORDER_NEAR_BLACK 18 /* limited-range black plus two codes */
 
 /* Inspect the middle half of each line so bars on the other axis do not
  * bias the vote. Allow isolated noise in the black area.
  */
 static bool p3i_black_line(const u8 *luma, unsigned int offset,
-			   unsigned int step, unsigned int length)
+			   unsigned int step, unsigned int length,
+			   u8 threshold, unsigned int max_light)
 {
 	unsigned int light = 0;
 	unsigned int i;
@@ -10105,7 +10107,7 @@ static bool p3i_black_line(const u8 *luma, unsigned int offset,
 	for (i = 1; i <= 16; i++) {
 		unsigned int pos = length / 4 + (length / 2) * i / 17;
 
-		if (luma[offset + pos * step] > P3I_BORDER_BLACK_MAX && ++light > 1)
+		if (luma[offset + pos * step] > threshold && ++light > max_light)
 			return false;
 	}
 	return true;
@@ -10123,7 +10125,7 @@ static unsigned int p3i_measure_edge(const u8 *luma,
 
 	for (count = 0; count <= edge->depth / 3; count++) {
 		if (!p3i_black_line(luma, edge->start + (int)count * edge->direction,
-				    edge->step, edge->length))
+				    edge->step, edge->length, P3I_BORDER_BLACK_MAX, 1))
 			break;
 	}
 
@@ -10161,11 +10163,11 @@ static bool p3i_asymmetric_edge(const u8 *luma, const struct p3i_border_edge *ed
 	return false;
 }
 
-/* A dark foreground can pass both center tests. For a one-sided matte,
- * check the outer fifth at each end of the span between perpendicular bars.
+/* Check the outer fifth at each end of the span between perpendicular bars.
+ * A dark foreground can pass both center tests.
  */
-static bool p3i_one_sided_edge(const u8 *luma, const struct p3i_border_edge *edge,
-			       unsigned int count, unsigned int leading, unsigned int trailing)
+static bool p3i_outer_edge(const u8 *luma, const struct p3i_border_edge *edge,
+			   unsigned int count, unsigned int leading, unsigned int trailing)
 {
 	unsigned int span = edge->length - leading - trailing;
 	int direction = edge->direction;
@@ -10206,17 +10208,28 @@ static bool p3i_measure_edges(const u8 *luma, const struct p3i_border_edge edges
 			return false;
 	}
 	for (i = 0; i < 4; i++) {
+		const struct p3i_border_edge *edge = &edges[i];
 		unsigned int opposite = border[i ^ 1];
 		unsigned int across = i < 2 ? 2 : 0;
+		bool unequal = abs((int)border[i] - (int)opposite) > 1;
+		/* A single tap on the opposite edge can be raster noise. */
+		bool check_outer = unequal && opposite <= 1;
 
-		if (abs((int)border[i] - (int)opposite) <= 1)
-			continue;
-		if (!p3i_asymmetric_edge(luma, &edges[i], border[i]))
+		if (unequal && !p3i_asymmetric_edge(luma, edge, border[i]))
 			return false;
-		/* The opposite edge can contain a single cell of raster noise. */
-		if (border[i] > 1 && opposite <= 1 &&
-		    !p3i_one_sided_edge(luma, &edges[i], border[i],
-					border[across], border[across + 1]))
+
+		/* Dark picture content can mimic paired bars. If fewer than half
+		 * the midpoint probes are near black, require the same wide
+		 * boundary as for a one-sided matte.
+		 */
+		if (border[i] > 1 && opposite > 1) {
+			int middle = edge->start + (int)(border[i] / 2) * edge->direction;
+
+			check_outer = !p3i_black_line(luma, middle, edge->step, edge->length,
+						      P3I_BORDER_NEAR_BLACK, 8);
+		}
+		if (check_outer && !p3i_outer_edge(luma, edge, border[i],
+						   border[across], border[across + 1]))
 			return false;
 	}
 	return true;

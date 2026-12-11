@@ -62,6 +62,9 @@ def run_cases(measure):
         if expected:
             assert tuple(offsets) == tuple(bounds), (label, tuple(offsets), bounds)
 
+    def raised(along, depth, luma):
+        return 20 if luma == 16 else luma
+
     check("full frame", [0, 0, 0, 0])
     check("unequal paired mattes", [10, 17, 8, 13])
     check("one tap of difference", [7, 8, 0, 0])
@@ -87,10 +90,33 @@ def run_cases(measure):
         check("isolated bright speck", bounds, side,
               lambda p, d, luma: 60 if p == span // 10 and d == 1 else luma)
 
+        # A dim scene can look like two bars even when both center
+        # boundaries have strong contrast. Exercise both axes and ends.
+        def black_matte(along, depth, luma):
+            if luma == 16:
+                return 18
+            return 20 if along < span // 4 and depth < 11 else luma
+
+        for opposite in (7, 8, 10):
+            bounds[side ^ 1] = opposite
+
+            check("raised matte with wide boundary", bounds, side, raised)
+            check("near-black matte beside dark picture", bounds, side, black_matte)
+            for far_end in (False, True):
+                def shadow(along, depth, luma):
+                    pos = span - 1 - along if far_end else along
+                    if pos < span // 4 and depth < 11:
+                        return 20
+                    return raised(along, depth, luma)
+                check("raised band fades into picture", bounds, side, shadow, False)
+
+        bounds[side ^ 1] = 0
         # The outer probes must fall inside the perpendicular mattes.
         across = 2 if side < 2 else 0
         bounds[across] = bounds[across + 1] = span // 5
         check("genuine one-sided matte with perpendicular mattes", bounds, side)
+        bounds[side ^ 1] = 7
+        check("raised paired mattes with perpendicular mattes", bounds, side, raised)
 
 
 if __name__ == "__main__":

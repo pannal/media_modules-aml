@@ -11908,6 +11908,21 @@ static void aspect_ratio_set(struct hevc_state_s *hevc)
 		hevc->frame_ar = !hevc->pic_w ? 0x3ff : 0x100 * hevc->pic_h * hevc->cur_pic->sar_height / (hevc->pic_w * hevc->cur_pic->sar_width);
 }
 
+static u32 hevc_video_signal(u32 vui, u32 colour)
+{
+	u32 signal = (vui << 16) | colour;
+
+	/*
+	 * With video_signal_type present but colour_description absent,
+	 * the RPM can contain the next VUI bits in the colour fields.
+	 * They can look like PQ. HEVC infers unspecified (2) for all three.
+	 */
+	if ((signal & VIDEO_SIGNAL_TYPE_AVAILABLE_MASK) && !(signal & BIT(24)))
+		signal = (signal & 0xff000000) | 0x020202;
+
+	return signal;
+}
+
 static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 {
 	struct hevc_state_s *hevc = (struct hevc_state_s *) data;
@@ -12591,6 +12606,7 @@ force_output:
 					__func__);
 			}
 		} else if (hevc->wait_buf == 0) {
+			u32 signal;
 			u32 vui_time_scale;
 			u32 vui_num_units_in_tick;
 			unsigned char reconfig_flag = 0;
@@ -12734,39 +12750,12 @@ force_output:
 				//hevc->gvs->frame_dur = hevc->frame_dur;
 			}
 
-			if (hevc->video_signal_type !=
-				((hevc->param.p.video_signal_type << 16)
-					| hevc->param.p.color_description)) {
-					u32 v = hevc->param.p.video_signal_type;
-					u32 c = hevc->param.p.color_description;
-#if 0
-				if (v & 0x2000) {
-					hevc_print(hevc, 0,
-					"video_signal_type present:\n");
-					hevc_print(hevc, 0, " %s %s\n",
-					video_format_names[(v >> 10) & 7],
-						((v >> 9) & 1) ?
-						"full_range" : "limited");
-					if (v & 0x100) {
-						hevc_print(hevc, 0,
-						" color_description present:\n");
-						hevc_print(hevc, 0,
-						"  color_primarie = %s\n",
-						color_primaries_names
-						[v & 0xff]);
-						hevc_print(hevc, 0,
-						"  transfer_characteristic = %s\n",
-						transfer_characteristics_names
-						[(c >> 8) & 0xff]);
-						hevc_print(hevc, 0,
-						"  matrix_coefficient = %s\n",
-						matrix_coeffs_names[c & 0xff]);
-					}
-				}
-#endif
-			hevc->video_signal_type = (v << 16) | c;
-			video_signal_type = hevc->video_signal_type;
-		}
+			signal = hevc_video_signal(hevc->param.p.video_signal_type,
+						   hevc->param.p.color_description);
+			if (hevc->video_signal_type != signal) {
+				hevc->video_signal_type = signal;
+				video_signal_type = signal;
+			}
 
 		if (use_cma &&
 		(hevc->param.p.slice_segment_address == 0)

@@ -13,13 +13,61 @@ def main():
     start = driver.index("#define P3I_BORDER_BLACK_MAX")
     end = driver.index("/* Match Kodi's common ratios", start)
     helpers = driver[start:end]
+    crop = driver[driver.index('static bool p3i_cropped_l5('):driver.index('static bool p3i_border_supported(')]
+    publish = driver[driver.index('static void p3i_publish_frame_l5('):driver.index('static void p3i_measure_borders(')]
     wrapper = """
 #include <stdbool.h>
 #include <stdlib.h>
 typedef unsigned char u8;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define max(a, b) ((a) > (b) ? (a) : (b))
-""" + helpers + """
+struct vframe_s {unsigned width,height; bool discard_dv_data;};
+struct provider_active_area_req_s {
+    const struct vframe_s *vf; bool valid; u8 clear_edges; unsigned short top,bottom,left,right;
+};
+struct hevc_state_s {
+    bool dv_duallayer; unsigned short p3i_crop_width, p3i_crop_height;
+    struct provider_active_area_req_s p3i_last_frame_area, p3i_frame_area[2];
+};
+""" + helpers + crop + publish + """
+#include <assert.h>
+void check_slots(void) {
+    struct hevc_state_s state = {0};
+    struct vframe_s vf[2] = {{3840,1744,0},{3840,2160,0}};
+    unsigned int offsets[] = {170,170,0,0};
+    assert(p3i_frame_l5_supported(&state, vf));
+    state.dv_duallayer = true;
+    assert(!p3i_frame_l5_supported(&state, vf));
+    state.dv_duallayer = false;
+    p3i_publish_frame_l5(&state,vf+1,1,true,true,offsets,0,0);
+    p3i_publish_frame_l5(&state,vf,0,true,false,offsets,3,0);
+    assert(!state.p3i_frame_area[0].valid && state.p3i_frame_area[0].clear_edges==3);
+    assert(state.p3i_frame_area[1].valid && state.p3i_frame_area[1].top==170);
+    p3i_publish_frame_l5(&state,vf,0,true,false,offsets,0,0);
+    assert(state.p3i_frame_area[0].clear_edges==3); /* dark frame, no new evidence */
+    p3i_publish_frame_l5(&state,vf,0,true,false,offsets,0,1);
+    assert(state.p3i_frame_area[0].clear_edges==2);
+    p3i_publish_frame_l5(&state,vf,0,true,false,offsets,0,2);
+    assert(!state.p3i_frame_area[0].clear_edges);
+    p3i_publish_frame_l5(&state,vf,0,true,false,offsets,3,0);
+    vf->height=2024;
+    p3i_publish_frame_l5(&state,vf,0,true,false,offsets,0,0);
+    assert(!state.p3i_frame_area[0].clear_edges);
+    p3i_publish_frame_l5(&state,vf,0,false,false,offsets,15,0);
+    assert(!state.p3i_frame_area[0].clear_edges);
+    p3i_publish_frame_l5(&state,vf+1,1,true,false,offsets,0,0);
+    assert(!state.p3i_frame_area[1].valid);
+}
+u8 edge_evidence(const u8 *luma, int w, int h) {
+    const struct p3i_border_edge edges[] = {
+        {0,w,1,w,h}, {(h-1)*w,-w,1,w,h}, {0,1,w,h,w}, {w-1,-1,w,h,w}
+    };
+    unsigned int border[4];
+    u8 clear = p3i_clear_edges(luma,edges);
+    u8 bars = p3i_measure_edges(luma,edges,border) ? p3i_bar_edges(luma,edges,border) : 0;
+    return clear | (bars << 4);
+}
+
 bool measure(const u8 *luma, int w, int h, int stride, unsigned int *border)
 {
     const struct p3i_border_edge edges[4] = {
@@ -33,7 +81,34 @@ bool measure(const u8 *luma, int w, int h, int stride, unsigned int *border)
         lib = Path(tmp) / "edge.so"
         subprocess.run(["cc", "-std=c99", "-O2", "-shared", "-fPIC", "-x", "c", "-",
                         "-o", lib], input=wrapper, text=True, check=True)
-        measure = ctypes.CDLL(str(lib)).measure
+        driver_lib = ctypes.CDLL(str(lib))
+        driver_lib.check_slots()
+        evidence = driver_lib.edge_evidence
+        evidence.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        evidence.restype = ctypes.c_ubyte
+        for scale in (2, 4):
+            w, h = 3840 // scale, 1744 // scale
+            def edges(data):
+                masks = evidence(bytes(data), w, h)
+                return masks & 15, masks >> 4  # picture, confirmed bar
+
+            picture = bytes([90]) * (w * h)
+            assert edges(picture) == (15, 0)
+            assert edges(bytes([16]) * (w * h)) == (0, 0)
+            for rows in (1, 172 // scale):
+                bar = bytes([16]) * (rows * w)
+                assert edges(bar + picture[len(bar):]) == (14, 1 if rows > 1 else 0)
+                assert edges(picture[:-len(bar)] + bar) == (13, 2 if rows > 1 else 0)
+                bars = bytearray(bar + picture[len(bar):-len(bar)] + bar)
+                assert edges(bars) == (12, 3 if rows > 1 else 0)
+                if rows > 1:
+                    # Isolated noise and a bright outer line both defeat the raw zero test.
+                    for j in (1, 2):
+                        bars[w // 4 + (w // 2) * j // 17] = 90
+                    assert edges(bars)[0] == 12
+                    bars[:w] = picture[:w]
+                    assert edges(bars)[0] == 12
+        measure = driver_lib.measure
         measure.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                             ctypes.POINTER(ctypes.c_uint)]
         measure.restype = ctypes.c_bool

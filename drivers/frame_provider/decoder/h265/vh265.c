@@ -2147,6 +2147,7 @@ struct hevc_state_s {
 	unsigned long p3i_border_next;
 	bool p3i_frame_l5;
 	struct provider_active_area_req_s p3i_last_frame_area;
+	u16 p3i_crop_width, p3i_crop_height;
 	struct provider_active_area_req_s p3i_frame_area[VF_POOL_SIZE];
 	u32 performance_profile;
 	struct vdec_info *gvs;
@@ -9649,7 +9650,7 @@ static void vh265_vf_put(struct vframe_s *vf, void *op_arg)
 
 		if (slot >= 0) {
 			spin_lock_irqsave(&p3i_border_lock, flags);
-			hevc->p3i_frame_area[slot].valid = false;
+			hevc->p3i_frame_area[slot] = (struct provider_active_area_req_s){ 0 };
 			spin_unlock_irqrestore(&p3i_border_lock, flags);
 		}
 	}
@@ -9779,7 +9780,7 @@ static int vh265_event_cb(int type, void *data, void *op_arg)
 		if (!hevc->p3i_frame_l5 || slot < 0)
 			return 0;
 		spin_lock_irqsave(&p3i_border_lock, flags);
-		if (hevc->p3i_frame_area[slot].valid)
+		if (hevc->p3i_frame_area[slot].vf == req->vf)
 			*req = hevc->p3i_frame_area[slot];
 		spin_unlock_irqrestore(&p3i_border_lock, flags);
 	} else if (type & VFRAME_EVENT_RECEIVER_GET_AUX_DATA) {
@@ -10343,11 +10344,61 @@ static bool p3i_border_signal_supported(u32 signal)
 		(transfer == 1 || transfer == 2) && (matrix == 1 || matrix == 2);
 }
 
+static bool p3i_cropped_l5(const struct vframe_s *vf)
+{
+	return (vf->width == 3840 && vf->height < 2160) ||
+		(vf->width == 1920 && vf->height < 1080) ||
+		(vf->height == 2160 && vf->width < 3840) ||
+		(vf->height == 1080 && vf->width < 1920);
+}
+
 static bool p3i_frame_l5_supported(const struct hevc_state_s *hevc, const struct vframe_s *vf)
 {
 	return !hevc->dv_duallayer && !vf->discard_dv_data &&
 		((vf->width == 3840 && vf->height == 2160) ||
-		 (vf->width == 1920 && vf->height == 1080));
+		 (vf->width == 1920 && vf->height == 1080) ||
+		 p3i_cropped_l5(vf));
+}
+
+/* A raw border count of zero can mean just two bright samples. Require
+ * picture across half the probes on all three outer lines. Never infer
+ * a new clear edge from a rounded offset.
+ */
+static u8 p3i_clear_edges(const u8 *luma, const struct p3i_border_edge edges[4])
+{
+	u8 clear = 0;
+	int i, j;
+
+	for (i = 0; i < 4; i++) {
+		const struct p3i_border_edge *edge = &edges[i];
+		unsigned int bright = 0;
+
+		for (j = 1; j <= 16; j++) {
+			unsigned int pos = edge->length / 4 + (edge->length / 2) * j / 17;
+			const u8 *p = luma + edge->start + pos * edge->step;
+
+			if (p[0] > P3I_BORDER_BLACK_MAX &&
+			    p[edge->direction] > P3I_BORDER_BLACK_MAX &&
+			    p[2 * edge->direction] > P3I_BORDER_BLACK_MAX)
+				bright++;
+		}
+		if (bright >= 8)
+			clear |= 1U << i;
+	}
+	return clear;
+}
+
+/* Restore authored offsets only on a distinct transition out of black. */
+static u8 p3i_bar_edges(const u8 *luma, const struct p3i_border_edge edges[4],
+			const unsigned int border[4])
+{
+	u8 bars = 0;
+	int i;
+
+	for (i = 0; i < 4; i++)
+		if (border[i] > 1 && p3i_asymmetric_edge(luma, &edges[i], border[i]))
+			bars |= 1U << i;
+	return bars;
 }
 
 static bool p3i_border_supported(const struct PIC_s *pic, const struct vframe_s *vf,
@@ -10388,18 +10439,37 @@ static void p3i_clear_frame_l5(struct hevc_state_s *hevc)
 	if (!hevc->p3i_frame_l5)
 		return;
 	spin_lock_irqsave(&p3i_border_lock, flags);
-	hevc->p3i_last_frame_area.valid = false;
+	hevc->p3i_last_frame_area = (struct provider_active_area_req_s){ 0 };
 	spin_unlock_irqrestore(&p3i_border_lock, flags);
 }
 
 /* Called in picture output order and under p3i_border_lock. */
 static void p3i_publish_frame_l5(struct hevc_state_s *hevc, const struct vframe_s *vf,
 				 int slot, bool supported, bool confirmed,
-				 const unsigned int *offset)
+				 const unsigned int *offset, u8 clear_edges, u8 bar_edges)
 {
 	struct provider_active_area_req_s *last = &hevc->p3i_last_frame_area;
 	struct provider_active_area_req_s *area = &hevc->p3i_frame_area[slot];
 
+	/* A cropped picture has no full-frame rectangle to export to DQBUF. */
+	if (p3i_cropped_l5(vf)) {
+		/* Hold each decision through fades and weak samples. A positive
+		 * boundary restores the authored edge, never a measured size.
+		 */
+		u8 held = last->clear_edges;
+
+		if (vf->width != hevc->p3i_crop_width || vf->height != hevc->p3i_crop_height)
+			held = 0;
+		hevc->p3i_crop_width = vf->width;
+		hevc->p3i_crop_height = vf->height;
+		*last = (struct provider_active_area_req_s) {
+			.clear_edges = supported ? (held & ~bar_edges) | clear_edges : 0,
+		};
+		*area = *last;
+		area->vf = vf;
+		return;
+	}
+	last->clear_edges = 0;
 	if (!supported)
 		last->valid = false;
 	else if (confirmed)
@@ -10441,6 +10511,7 @@ static void p3i_measure_borders(struct hevc_state_s *hevc, struct PIC_s *pic,
 	bool publish_latest = !time_before(now, hevc->p3i_border_next);
 	bool frame_supported = false;
 	bool frame_valid = false;
+	u8 clear_edges = 0, bar_edges = 0;
 	int i;
 
 	/* This bounded prototype reads the current PIC synchronously, before
@@ -10472,8 +10543,14 @@ static void p3i_measure_borders(struct hevc_state_s *hevc, struct PIC_s *pic,
 	if (sample.peak < 40)
 		goto publish;
 
+	if (frame_supported && p3i_cropped_l5(vf))
+		clear_edges = p3i_clear_edges(luma, edges);
+
 	if (!p3i_measure_edges(luma, edges, border))
 		goto publish;
+
+	if (frame_supported && p3i_cropped_l5(vf))
+		bar_edges = p3i_bar_edges(luma, edges, border);
 
 	for (i = 0; i < ARRAY_SIZE(edges); i++)
 		offset[i] = scale * border[i];
@@ -10489,7 +10566,7 @@ static void p3i_measure_borders(struct hevc_state_s *hevc, struct PIC_s *pic,
 	/* L5 affects the sink. Demand a clear boundary on both sides and
 	 * keep a sample's worth of margin inside the measured black area.
 	 */
-	if (frame_supported &&
+	if (frame_supported && !p3i_cropped_l5(vf) &&
 	    abs((int)border[0] - (int)border[1]) <= 1 &&
 	    abs((int)border[2] - (int)border[3]) <= 1) {
 		frame_valid = true;
@@ -10512,7 +10589,8 @@ static void p3i_measure_borders(struct hevc_state_s *hevc, struct PIC_s *pic,
 publish:
 	spin_lock_irqsave(&p3i_border_lock, flags);
 	if (slot >= 0)
-		p3i_publish_frame_l5(hevc, vf, slot, frame_supported, frame_valid, offset);
+		p3i_publish_frame_l5(hevc, vf, slot, frame_supported, frame_valid,
+				     offset, clear_edges, bar_edges);
 	if (publish_latest && hevc->p3i_border_token && id < ARRAY_SIZE(p3i_border_sessions) &&
 	    p3i_border_sessions[id].token == hevc->p3i_border_token &&
 	    p3i_border_sessions[id].status == 'Y')
@@ -10528,7 +10606,7 @@ static void p3i_reset_borders(struct hevc_state_s *hevc, bool retire)
 	unsigned long flags;
 
 	spin_lock_irqsave(&p3i_border_lock, flags);
-	hevc->p3i_last_frame_area.valid = false;
+	hevc->p3i_last_frame_area = (struct provider_active_area_req_s){ 0 };
 	memset(hevc->p3i_frame_area, 0, sizeof(hevc->p3i_frame_area));
 	if (p3i_border_owner == hevc->p3i_border_owner) {
 		p3i_border_sample.valid = false;
@@ -10657,7 +10735,7 @@ static int post_video_frame(struct vdec_s *vdec, struct PIC_s *pic)
 
 			if (slot >= 0) {
 				spin_lock_irqsave(&p3i_border_lock, flags);
-				hevc->p3i_frame_area[slot].valid = false;
+				hevc->p3i_frame_area[slot] = (struct provider_active_area_req_s){ 0 };
 				spin_unlock_irqrestore(&p3i_border_lock, flags);
 			}
 		}

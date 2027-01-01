@@ -170,11 +170,16 @@ static ssize_t threadrw_write_in(
 			} else if (ret == -EAGAIN) {
 				if (!(task->file->f_flags & O_NONBLOCK) &&
 					(++wait_num < 10)) {
+					/* do_write_work() frees the buffers,
+					 * and needs the mutex for it.
+					 */
+					mutex_unlock(&task->mutex);
 					wait_event_interruptible_timeout(
 						task->wq,
 						!kfifo_is_empty(
 							&task->freefifo),
 						HZ / 100);
+					mutex_lock(&task->mutex);
 					continue;	/* write again. */
 				}
 				ret = -EAGAIN;
